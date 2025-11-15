@@ -7,7 +7,6 @@ import numpy as np
 import time
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from dotenv import load_dotenv
 from typing import List, Dict, Any
 from sentence_transformers import SentenceTransformer
 from huggingface_hub import InferenceClient
@@ -15,10 +14,11 @@ from fuzzywuzzy import fuzz
 import re 
 
 # --- Configuration & Initialization ---
-load_dotenv()
+# The deployment environment (Hugging Face Spaces) will set this via Secrets
 HF_API_KEY = os.getenv("HUGGINGFACE_API_KEY")
 if not HF_API_KEY:
-    print("FATAL: HUGGINGFACE_API_KEY environment variable is not set.")
+    # Fail fast if the secret is not set in the environment
+    print("FATAL: HUGGINGFACE_API_KEY environment variable is not set. Exiting.")
     exit(1)
 
 # Shared configuration
@@ -27,7 +27,7 @@ METADATA_FILE = "message_metadata.json"
 EMBEDDING_MODEL_NAME = 'all-MiniLM-L6-v2'
 LLM_MODEL_ID = "mistralai/Mistral-7B-Instruct-v0.2"
 RAG_TOP_K = 5 # Number of best messages sent to LLM
-RAG_TOP_K_SEARCH = 30 # NEW: Number of candidates retrieved from FAISS (higher for depth)
+RAG_TOP_K_SEARCH = 30 # Number of candidates retrieved from FAISS (higher for depth)
 
 # --- FastAPI App Definition ---
 app = FastAPI(
@@ -71,10 +71,6 @@ async def startup_event():
     except Exception as e:
         raise FileNotFoundError(f"Metadata file not found: {METADATA_FILE}. Error: {e}")
     
-    # Check loaded names for debugging purposes
-    sample_names = list(set([m['user_name'] for m in METADATA]))[:5]
-    print(f"DEBUG: Sample names loaded: {sample_names}...")
-    
     # Load Embedding Model
     EMBEDDING_MODEL = SentenceTransformer(EMBEDDING_MODEL_NAME)
     
@@ -89,24 +85,22 @@ async def startup_event():
 
 def extract_user_name(question: str, available_names: List[str]) -> str | None:
     """
-    FIXED: Uses a robust two-stage fuzzy matching system:
-    1. Exact match for full names.
-    2. High-confidence first-name match for single-word queries (e.g., 'Amira').
+    FIXED: Uses a robust fuzzy matching system with a lower threshold to capture 
+    single names (like 'Amina') from complex full names ('Amina Van Den Berg').
     """
     question_lower = question.lower()
     
-    # Define a high-confidence threshold for matching a single token to a first name
-    # Score 90 is used to ensure high certainty when matching 'Amira' to 'Amira...'
-    first_name_match_score = 90
     best_match_name = None
+    # CRITICAL FIX: Lowered threshold significantly to 60 for single-word name matches.
+    best_score = 60 
     
     # 1. Exact Substring Match (Highest confidence, should catch "Vikram Desai" in the query)
     for name in available_names:
         if name.lower() in question_lower:
             return name
             
-    # 2. Heuristic: Find the likely subject name token in the question
-    # This grabs the word most likely to be a name (e.g., 'Amira' in 'What are Amira's...')
+    # 2. Fuzzy Match Fallback (For single names like "Amira" or "Vikram")
+    # Heuristic: Find the likely subject name token in the question
     question_tokens = [t for t in question_lower.split() if t not in ['how', 'many', 'does', 'is', 'a', 'the', 'what', 'are', 'i']]
     
     if not question_tokens:
@@ -114,8 +108,9 @@ def extract_user_name(question: str, available_names: List[str]) -> str | None:
         
     subject_token = question_tokens[0] # Assume the first remaining token is the subject name
     
-    # 3. Match the subject token against the first name of all available members
+    # Iterate through all available names
     for full_name in available_names:
+        full_name_lower = full_name.lower()
         first_name = full_name.split()[0].lower()
         
         # Use token_sort_ratio to compare the subject token (e.g., 'amina') 
@@ -123,11 +118,15 @@ def extract_user_name(question: str, available_names: List[str]) -> str | None:
         score = fuzz.token_sort_ratio(subject_token, first_name)
         
         # If the score meets the high confidence threshold, it's the right person.
-        if score >= first_name_match_score:
-             return full_name 
+        if score >= best_score:
+             best_score = score
+             best_match_name = full_name 
+             # Optimization: If we find a perfect token match, we can stop early
+             if score == 100:
+                return full_name
 
-    # If no match was found above the threshold, return None
-    return None
+    # The highest scoring name will be returned if it meets the minimum threshold (60)
+    return best_match_name
 
 
 def generate_rag_prompt_messages(question: str, context_messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
