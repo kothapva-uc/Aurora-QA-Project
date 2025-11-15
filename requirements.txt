@@ -1,0 +1,13 @@
+# requirements.txt
+fastapi
+uvicorn
+requests
+pydantic
+python-dotenv
+sentence-transformers
+fuzzywuzzy 
+python-levenshtein
+# Use the CPU version of FAISS to avoid complex GPU setup
+faiss-cpu
+# Hugging Face dependencies for the LLM client
+huggingface-hub
